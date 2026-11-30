@@ -61,6 +61,30 @@ def collect(driver, race_date, venue, first_post, with_indices):
     return win_data, qin_data, dbl_data, indices, status
 
 
+def archive_settled(token, dry_run):
+    """After the window closes: freeze each settled race's final prices (public HKJC GraphQL, no browser)."""
+    from datetime import timedelta
+    from post_race_archive import archive, graphql
+    now = datetime.now(HK)
+    allowed = {now.date().isoformat()} | ({(now.date()-timedelta(days=1)).isoformat()} if now.hour < 3 else set())
+    meetings = graphql('race_meetings', {'date': None, 'venueCode': None}).get('raceMeetings') or []
+    done = [m for m in meetings if m.get('date') in allowed and m.get('venueCode') in ('ST', 'HV')
+            and any(r.get('status') == 'RESULT' for r in m.get('races') or [])]
+    if not done:
+        print('賽後存檔：今日／昨夜冇已派彩場次，略過', flush=True)
+        return
+    work = Path(tempfile.mkdtemp(prefix='archive-'))
+    repo = work/'odds-data'
+    if token and not dry_run:
+        store.clone_data_branch(token, repo, sparse=['post-race'])
+    else:
+        repo.mkdir(parents=True)
+    result = archive(repo/'post-race')
+    print(f"賽後存檔：新增 {len(result['saved'])} 場；已存 {result['existing']} 場；待重試 {len(result['errors'])}", flush=True)
+    if result['saved'] and token and not dry_run:
+        store.push_paths(repo, ['post-race'], token, 'Archive settled races')
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--date', default='')
@@ -72,12 +96,18 @@ def main():
     plan = discover(now, args.date or None, args.venue)   # hourly capture: every hour inside the window
     print('閘門:', plan['reason'], flush=True)
     out('run', 'true' if plan['run'] else 'false')
+    token = os.environ.get('ODDS_DATA_TOKEN', '')
     if not plan['run']:
+        try:
+            archive_settled(token, args.dry_run)
+        except SystemExit:
+            raise
+        except Exception as exc:   # archive trouble must not fail the capture workflow
+            print('賽後存檔失敗（下次重試）:', type(exc).__name__, str(exc)[:160], flush=True)
         return 0
     race_date, venue, first_post = plan['race_date'], plan['venue'], plan['first_post']
     first = datetime.fromisoformat(first_post)
     set_deadline(first_post)
-    token = os.environ.get('ODDS_DATA_TOKEN', '')
     if not token and not args.dry_run:
         raise SystemExit('缺少 ODDS_DATA_TOKEN（Secrets），不能推送；未抓取。')
     work = Path(tempfile.mkdtemp(prefix='capture-'))

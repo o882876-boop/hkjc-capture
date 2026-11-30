@@ -14,8 +14,17 @@ from urllib.request import Request, urlopen
 
 from odds_basic import HK, now_hk
 
-PRIVATE_REPO = os.environ.get('PRIVATE_REPO', 'o882876-boop/hkjc-odds')
 DATA_BRANCH = 'odds-data'
+
+
+def private_url():
+    """Private repo comes from a secret (owner/name), never from the code. PRIVATE_DATA_URL is for tests."""
+    if os.environ.get('PRIVATE_DATA_URL'):
+        return os.environ['PRIVATE_DATA_URL']
+    repo = os.environ.get('PRIVATE_DATA_REPO', '').strip()
+    if not repo or repo.count('/') != 1:
+        raise SystemExit('缺少 PRIVATE_DATA_REPO（Secrets，格式 owner/name）；未抓取。')
+    return f'https://github.com/{repo}.git'
 
 
 def pool_json(mapping):
@@ -49,21 +58,30 @@ def _git(args, cwd, token=None, check=True):
     return subprocess.run(cmd + args, cwd=cwd, check=check, capture_output=True, text=True)
 
 
-def clone_data_branch(token, directory):
-    url = f'https://github.com/{PRIVATE_REPO}.git'
-    result = _git(['clone', '--depth', '1', '--branch', DATA_BRANCH, '--no-tags', url, str(directory)],
-                  cwd='.', token=token, check=False)
+def clone_data_branch(token, directory, sparse=None):
+    """Shallow clone of the private data branch; `sparse` limits the checkout to those folders."""
+    cmd = ['clone', '--depth', '1', '--branch', DATA_BRANCH, '--no-tags']
+    if sparse:
+        cmd += ['--filter=blob:none', '--sparse']
+    result = _git(cmd + [private_url(), str(directory)], cwd='.', token=token, check=False)
     if result.returncode:
         raise RuntimeError('未能複製私人資料分支（只顯示結果碼，不顯示內容）: '+str(result.returncode))
+    if sparse:
+        _git(['sparse-checkout', 'set', *sparse], directory, token)
     return Path(directory)
 
 
 def push_snapshot(repo_dir, path, token, attempts=5):
-    rel = os.path.relpath(path, repo_dir)
+    return push_paths(repo_dir, [os.path.relpath(path, repo_dir)], token, 'Capture odds snapshot', attempts)
+
+
+def push_paths(repo_dir, paths, token, message, attempts=5):
     _git(['config', 'user.name', 'hkjc-capture[bot]'], repo_dir)
     _git(['config', 'user.email', 'hkjc-capture@users.noreply.github.com'], repo_dir)
-    _git(['add', rel], repo_dir)
-    _git(['commit', '-q', '-m', 'Capture odds snapshot'], repo_dir)
+    _git(['add', *paths], repo_dir)
+    if _git(['diff', '--cached', '--quiet'], repo_dir, check=False).returncode == 0:
+        return False   # nothing new
+    _git(['commit', '-q', '-m', message], repo_dir)
     for attempt in range(1, attempts+1):
         pull = _git(['pull', '--rebase', '-q', 'origin', DATA_BRANCH], repo_dir, token, check=False)
         push = _git(['push', '-q', 'origin', f'HEAD:{DATA_BRANCH}'], repo_dir, token, check=False) if pull.returncode == 0 else pull
@@ -76,7 +94,7 @@ def push_snapshot(repo_dir, path, token, attempts=5):
 def dispatch_rebuild(token, race_date, venue, first_post):
     body = json.dumps({'event_type': 'snapshot-ready',
                        'client_payload': {'race_date': race_date, 'venue': venue, 'first_post': first_post}}).encode()
-    request = Request(f'https://api.github.com/repos/{PRIVATE_REPO}/dispatches', data=body, method='POST',
+    request = Request(f'https://api.github.com/repos/{os.environ["PRIVATE_DATA_REPO"].strip()}/dispatches', data=body, method='POST',
                       headers={'Authorization': f'Bearer {token}', 'Accept': 'application/vnd.github+json',
                                'X-GitHub-Api-Version': '2022-11-28', 'Content-Type': 'application/json'})
     with urlopen(request, timeout=30) as response:

@@ -46,6 +46,8 @@ jobs:
       - name: Capture
         env:
           ODDS_DATA_TOKEN: ${{ secrets.ODDS_DATA_TOKEN }}
+          # owner/name of the private data repository: a secret so it stays out of code and logs
+          PRIVATE_DATA_REPO: ${{ secrets.PRIVATE_DATA_REPO || vars.PRIVATE_DATA_REPO }}
           DATE: ${{ inputs.date }}
           VENUE: ${{ inputs.venue || 'AUTO' }}
           INDICES: ${{ github.event_name != 'workflow_dispatch' || inputs.indices }}
