@@ -1,0 +1,119 @@
+"""Capture-only entry point: gate -> fetch WIN/DBL/QIN (+66888) -> raw snapshot -> private repo.
+
+No analysis, workbook or model lives in this repository. Prices and indices are never printed.
+"""
+import argparse
+import os
+import sys
+import tempfile
+from datetime import datetime
+from pathlib import Path
+
+from hourly_guard import already_captured
+from odds_basic import HK, OddsMap, assess_pools
+from schedule_window import WindowClosed, discover, enforce_deadline, is_capture_slot, set_deadline
+import snapshot_store as store
+
+
+def out(key, value):
+    if os.environ.get('GITHUB_OUTPUT'):
+        with open(os.environ['GITHUB_OUTPUT'], 'a') as handle:
+            handle.write(f'{key}={value}\n')
+
+
+def collect(driver, race_date, venue, first_post, with_indices):
+    from fetch_odds import fetch_double_odds, fetch_qin_odds, fetch_win_odds
+    win_data, total = fetch_win_odds(driver, race_date, venue)
+    for r in range(1, total+1):
+        if not win_data.get(r, {}).get('horses'):
+            refreshed, _ = fetch_win_odds(driver, race_date, venue, r, r)
+            win_data.update(refreshed)
+    if any(not win_data.get(r, {}).get('horses') for r in range(1, total+1)):
+        raise RuntimeError('獨贏場次資料缺漏，不保存快照')
+    dbl_data = fetch_double_odds(driver, race_date, venue, total)
+    qin_data = fetch_qin_odds(driver, race_date, venue, total)
+
+    def fill():
+        for r in range(1, total+1):
+            qin_data.setdefault(r, OddsMap())
+        for r in range(1, total):
+            dbl_data.setdefault((r, r+1), OddsMap())
+    fill()
+    quality, _, _ = assess_pools(win_data, qin_data, dbl_data)
+    for row in quality:  # retry each incomplete pool once
+        if row[3] < row[2]:
+            if row[0] == 'QIN':
+                r = int(row[1])
+                qin_data.update(fetch_qin_odds(driver, race_date, venue, total, r, r))
+            else:
+                r1, r2 = map(int, row[1].split('-'))
+                dbl_data.update(fetch_double_odds(driver, race_date, venue, total, r1, r2))
+    fill()
+    quality, _, _ = assess_pools(win_data, qin_data, dbl_data)
+    if any(row[7] is None or row[7] > 300 for row in quality):
+        refreshed, _ = fetch_win_odds(driver, race_date, venue, 1, total)
+        win_data.update(refreshed)
+    indices, status = [], '未啟用'
+    if with_indices:
+        enforce_deadline()
+        from indices_66888 import fetch_indices
+        indices, status = fetch_indices(driver, race_date, venue, win_data)
+    return win_data, qin_data, dbl_data, indices, status
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--date', default='')
+    parser.add_argument('--venue', default='AUTO', choices=['AUTO', 'ST', 'HV'])
+    parser.add_argument('--no-indices', action='store_true')
+    parser.add_argument('--dry-run', action='store_true', help='只抓取並保存到本機，不推送、不通知')
+    args = parser.parse_args()
+    now = datetime.now(HK)
+    plan = discover(now, args.date or None, args.venue)   # hourly capture: every hour inside the window
+    print('閘門:', plan['reason'], flush=True)
+    out('run', 'true' if plan['run'] else 'false')
+    if not plan['run']:
+        return 0
+    race_date, venue, first_post = plan['race_date'], plan['venue'], plan['first_post']
+    first = datetime.fromisoformat(first_post)
+    set_deadline(first_post)
+    token = os.environ.get('ODDS_DATA_TOKEN', '')
+    if not token and not args.dry_run:
+        raise SystemExit('缺少 ODDS_DATA_TOKEN（Secrets），不能推送；未抓取。')
+    work = Path(tempfile.mkdtemp(prefix='capture-'))
+    repo = work/'odds-data' if token and not args.dry_run else work
+    if token and not args.dry_run:
+        store.clone_data_branch(token, repo)
+    history = repo/'history'
+    if already_captured(history, race_date, venue, now):
+        print('此小時已有成功快照，略過', flush=True)
+        out('captured', 'false')
+        return 0
+    from fetch_odds import get_driver
+    driver = get_driver()
+    try:
+        win, qin, dbl, indices, status = collect(driver, race_date, venue, first_post, not args.no_indices)
+    finally:
+        driver.quit()
+    snapshot = store.build_snapshot(race_date, venue, win, qin, dbl, indices, status, first_post)
+    path = store.write_snapshot(history, snapshot)
+    print(f'快照已寫入 {path.name}；場數 {len(win)}；指數行數 {len(indices)}', flush=True)
+    out('captured', 'true')
+    if args.dry_run:
+        print('dry-run：不推送、不通知', flush=True)
+        return 0
+    store.push_snapshot(repo, path, token)
+    slot = is_capture_slot(first, now)
+    out('slot', 'true' if slot else 'false')
+    if slot:
+        print('分析時段：通知私人 repo 重砌報告 →', store.dispatch_rebuild(token, race_date, venue, first_post), flush=True)
+    else:
+        print('非分析時段：只保存快照，不通知', flush=True)
+    return 0
+
+
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except WindowClosed as exc:
+        print(str(exc), flush=True)

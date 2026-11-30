@@ -1,0 +1,56 @@
+name: Capture odds snapshot
+# Capture only. Raw snapshots are pushed to a PRIVATE repository; nothing is stored or printed here.
+on:
+  schedule:
+    - cron: '3 * * * *'      # hourly; the gate skips everything outside the pre-race window
+  workflow_dispatch:
+    inputs:
+      date:
+        description: 'YYYY-MM-DD, empty = auto'
+        required: false
+        default: ''
+      venue:
+        description: 'Venue'
+        type: choice
+        options: [AUTO, ST, HV]
+        default: AUTO
+      indices:
+        description: 'Also read the public 66888 page'
+        type: boolean
+        default: true
+      dry_run:
+        description: 'Capture to the runner only (no push, no notification)'
+        type: boolean
+        default: false
+permissions:
+  contents: read
+concurrency:
+  group: capture
+  cancel-in-progress: false
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      TZ: Asia/Hong_Kong
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: pip
+      - run: pip install -r requirements.txt
+      - run: python -m unittest discover -s tests
+      - name: Capture
+        env:
+          ODDS_DATA_TOKEN: ${{ secrets.ODDS_DATA_TOKEN }}
+          DATE: ${{ inputs.date }}
+          VENUE: ${{ inputs.venue || 'AUTO' }}
+          INDICES: ${{ github.event_name != 'workflow_dispatch' || inputs.indices }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+        run: |
+          args=(--venue "$VENUE")
+          if [[ -n "$DATE" ]]; then args+=(--date "$DATE"); fi
+          if [[ "$INDICES" != 'true' ]]; then args+=(--no-indices); fi
+          if [[ "$DRY_RUN" == 'true' ]]; then args+=(--dry-run); fi
+          python -u capture.py "${args[@]}"
