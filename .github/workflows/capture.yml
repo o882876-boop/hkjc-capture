@@ -2,7 +2,9 @@ name: Capture odds snapshot
 # Capture only. Raw snapshots are pushed to a PRIVATE repository; nothing is stored or printed here.
 on:
   schedule:
-    - cron: '3 * * * *'      # hourly; the gate skips everything outside the pre-race window
+    # Built-in schedules are best-effort. Extra ticks are harmless: one snapshot per HK hour (hourly_guard),
+    # and a tick outside the pre-race window ends right after the gate.
+    - cron: '3,23,43 * * * *'
   workflow_dispatch:
     inputs:
       date:
