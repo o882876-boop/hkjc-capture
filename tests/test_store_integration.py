@@ -69,6 +69,36 @@ class PrivateRepoRoundTrip(unittest.TestCase):
         git('clone', '-q', '--branch', 'odds-data', str(self.remote), str(verify), cwd=self.tmp.name)
         self.assertTrue((verify/'history'/'2026-10-21_HV'/path.name).exists())
 
+    def test_dispatch_failure_retries_without_recapturing(self):
+        day = '2026-10-21'
+        now = capture.datetime.fromisoformat('2026-10-20T14:03:00+08:00')
+        first_post = '2026-10-21T19:15:00+08:00'
+        plan = dict(run=True, reason='open', race_date=day, venue='HV', first_post=first_post)
+        with (
+            mock.patch.dict(os.environ, {'ODDS_DATA_TOKEN': 'tok'}),
+            mock.patch('sys.argv', ['capture']),
+            mock.patch.object(capture, 'datetime', wraps=capture.datetime) as dt,
+            mock.patch.object(capture, 'discover', return_value=plan),
+            mock.patch.object(capture, 'set_deadline'),
+            mock.patch('fetch_odds.get_driver', return_value=mock.Mock()),
+            mock.patch.object(capture, 'collect', return_value=({}, {}, {}, [], '')),
+            mock.patch.object(store, 'now_hk', return_value=now.isoformat()),
+            mock.patch.object(store, 'dispatch_rebuild', side_effect=[TimeoutError(), 204]) as dispatch,
+        ):
+            dt.now.return_value = now
+            with self.assertRaises(TimeoutError):
+                capture.main()
+            self.assertEqual(capture.main(), 0)
+            self.assertEqual(capture.main(), 0)
+            self.assertEqual(capture.collect.call_count, 1)
+            self.assertEqual(dispatch.call_count, 2)
+
+        verify = Path(self.tmp.name) / 'verify-dispatch'
+        git('clone', '-q', '--branch', 'odds-data', str(self.remote), str(verify), cwd=self.tmp.name)
+        history = verify / 'history' / f'{day}_HV'
+        self.assertEqual(len(list(history.glob('*.json'))), 1)
+        self.assertEqual(len(list(history.glob('*.rebuild-dispatched'))), 1)
+
     def test_missing_repo_secret_fails_loudly(self):
         with mock.patch.dict(os.environ, {'PRIVATE_DATA_URL': '', 'PRIVATE_DATA_REPO': ''}):
             with self.assertRaises(SystemExit):

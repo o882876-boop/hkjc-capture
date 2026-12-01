@@ -9,7 +9,7 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 
-from hourly_guard import already_captured
+from hourly_guard import captured_snapshot
 from odds_basic import HK, OddsMap, assess_pools
 from schedule_window import WindowClosed, discover, enforce_deadline, is_capture_slot, set_deadline
 import snapshot_store as store
@@ -59,6 +59,16 @@ def collect(driver, race_date, venue, first_post, with_indices):
         from indices_66888 import fetch_indices
         indices, status = fetch_indices(driver, race_date, venue, win_data)
     return win_data, qin_data, dbl_data, indices, status
+
+
+def notify_rebuild(repo, snapshot_path, token, race_date, venue, first_post):
+    marker = snapshot_path.with_suffix('.rebuild-dispatched')
+    if marker.exists():
+        return
+    status = store.dispatch_rebuild(token, race_date, venue, first_post)
+    marker.write_text(f'{status}\n', encoding='utf-8')
+    store.push_paths(repo, [str(marker.relative_to(repo))], token, 'Record report dispatch')
+    print('分析時段：已通知私人 repo 重砌報告 →', status, flush=True)
 
 
 def archive_settled(token, dry_run):
@@ -115,9 +125,14 @@ def main():
     if token and not args.dry_run:
         store.clone_data_branch(token, repo)
     history = repo/'history'
-    if already_captured(history, race_date, venue, now):
-        print('此小時已有成功快照，略過', flush=True)
+    slot = is_capture_slot(first, now)
+    out('slot', 'true' if slot else 'false')
+    existing = captured_snapshot(history, race_date, venue, now)
+    if existing is not None:
+        print('此小時已有成功快照，略過抓價', flush=True)
         out('captured', 'false')
+        if slot and not args.dry_run:
+            notify_rebuild(repo, existing, token, race_date, venue, first_post)
         return 0
     from fetch_odds import get_driver
     driver = get_driver()
@@ -133,10 +148,8 @@ def main():
         print('dry-run：不推送、不通知', flush=True)
         return 0
     store.push_snapshot(repo, path, token)
-    slot = is_capture_slot(first, now)
-    out('slot', 'true' if slot else 'false')
     if slot:
-        print('分析時段：通知私人 repo 重砌報告 →', store.dispatch_rebuild(token, race_date, venue, first_post), flush=True)
+        notify_rebuild(repo, path, token, race_date, venue, first_post)
     else:
         print('非分析時段：只保存快照，不通知', flush=True)
     return 0
