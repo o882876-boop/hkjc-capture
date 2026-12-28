@@ -46,6 +46,34 @@ def active_horses(info):
             if h.isdigit() and v.get('win_status') != 'withdrawn'}
 
 
+
+def win_capture_score(info):
+    # Compare whole-race snapshots, never splice quotes captured at different times.
+    horses = {n: h for n, h in info.get('horses', {}).items() if n.isdigit()}
+    def exact(h, pool):
+        v = h.get(pool)
+        return (h.get(pool + '_status') == 'exact' and
+                isinstance(v, (float, int)) and math.isfinite(v) and v > 0)
+    observed = sum(h.get('win_status') == 'withdrawn' or
+                   (exact(h, 'win') and exact(h, 'plc')) for h in horses.values())
+    known_win = sum(h.get('win_status') == 'withdrawn' or exact(h, 'win')
+                    for h in horses.values())
+    return len(horses), known_win, observed
+
+
+def win_capture_complete(info):
+    rows, _, complete = win_capture_score(info)
+    return rows > 0 and rows == complete
+
+
+def keep_better_win(win_data, refreshed):
+    for race, candidate in refreshed.items():
+        # Prevent a retry from replacing a complete field with blank or fewer rows.
+        if all(a >= b for a, b in zip(win_capture_score(candidate),
+                                      win_capture_score(win_data.get(race, {})))):
+            win_data[race] = candidate
+
+
 def assess_pools(win_data, qin_data, dbl_data, max_age=300):
     """Observed quotes >=80%, all active WIN known, captures within 5 min.
 
@@ -88,3 +116,4 @@ def assess_pools(win_data, qin_data, dbl_data, max_age=300):
             if usable:
                 (good_qin if pool == 'QIN' else good_dbl)[key] = valid
     return rows, good_qin, good_dbl
+

@@ -10,8 +10,9 @@ from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 from webdriver_manager.chrome import ChromeDriverManager
 
-from odds_basic import OddsMap, now_hk, parse_odds
-from schedule_window import enforce_deadline
+from odds_basic import OddsMap, now_hk, parse_odds, win_capture_complete, win_capture_score
+from schedule_window import enforce_deadline, WindowClosed
+from selenium.common.exceptions import TimeoutException
 
 
 def get_driver():
@@ -47,6 +48,42 @@ def validate_page_route(driver, race_date, venue, race):
 
 
 # ─── 抓獨贏賠率 ────────────────────────────────────────────
+def parse_win_table(soup):
+    race_name = ""
+    name_el = soup.find(class_=lambda c: c and "race-name" in c if c else False)
+    if name_el:
+        race_name = name_el.get_text(strip=True)
+
+    info = {"race_name": race_name, "horses": {}, "captured_at": now_hk()}
+    rows = soup.find_all("tr", class_=lambda c: c and "rc-odds-row" in c if c else False)
+
+    for row in rows:
+        no_el   = row.find("td", class_=lambda c: c and "rc-no" in c if c else False)
+        name_el = row.find("td", class_=lambda c: c and "horseName" in c if c else False)
+        if not no_el or not name_el:
+            continue
+
+        h_no   = no_el.get_text(strip=True)
+        h_name = name_el.get_text(strip=True)
+
+        odds_tds = row.find_all("td", class_=lambda c: c and "rc-odds" in c if c else False)
+        def raw_at(i):
+            if i >= len(odds_tds):
+                return ''
+            el = odds_tds[i].find('a') or odds_tds[i]
+            return el.get_text(strip=True)
+        wraw, praw = raw_at(0), raw_at(1)
+        win_odds, wstatus = parse_odds(wraw)
+        plc_odds, pstatus = parse_odds(praw)
+        if not h_no.isdigit():
+            continue
+        info["horses"][h_no] = {
+            "name": h_name, "win": win_odds, "plc": plc_odds,
+            "win_raw": wraw, "plc_raw": praw, "win_status": wstatus, "plc_status": pstatus}
+
+    return info
+
+
 def fetch_win_odds(driver, race_date, venue, from_race=None, to_race=None):
     """返回 {race_no: {horse_no: {"name": ..., "win": float}}}"""
     # 先開第1場取得總場數
@@ -72,43 +109,36 @@ def fetch_win_odds(driver, race_date, venue, from_race=None, to_race=None):
         try:
             soup = wait_and_parse(driver, url, "rc-odds-table", timeout=15)
             validate_page_route(driver, race_date, venue, race_no)
+        except WindowClosed:
+            raise
         except Exception:
             print("  第{}場獨贏載入失敗".format(race_no))
             continue
 
-        race_name = ""
-        name_el = soup.find(class_=lambda c: c and "race-name" in c if c else False)
-        if name_el:
-            race_name = name_el.get_text(strip=True)
-
-        win_data[race_no] = {"race_name": race_name, "horses": {}, "captured_at": now_hk()}
-        rows = soup.find_all("tr", class_=lambda c: c and "rc-odds-row" in c if c else False)
-
-        for row in rows:
-            no_el   = row.find("td", class_=lambda c: c and "rc-no" in c if c else False)
-            name_el = row.find("td", class_=lambda c: c and "horseName" in c if c else False)
-            if not no_el or not name_el:
-                continue
-
-            h_no   = no_el.get_text(strip=True)
-            h_name = name_el.get_text(strip=True)
-
-            odds_tds = row.find_all("td", class_=lambda c: c and "rc-odds" in c if c else False)
-            def raw_at(i):
-                if i >= len(odds_tds):
-                    return ''
-                el = odds_tds[i].find('a') or odds_tds[i]
-                return el.get_text(strip=True)
-            wraw, praw = raw_at(0), raw_at(1)
-            win_odds, wstatus = parse_odds(wraw)
-            plc_odds, pstatus = parse_odds(praw)
-            if not h_no.isdigit():
-                continue
-            win_data[race_no]["horses"][h_no] = {
-                "name": h_name, "win": win_odds, "plc": plc_odds,
-                "win_raw": wraw, "plc_raw": praw, "win_status": wstatus, "plc_status": pstatus}
-
-        print("  第{}場：{}匹馬".format(race_no, len(win_data[race_no]["horses"])))
+        # Rows can be rendered while odds cells still contain blanks. Wait for
+        # real W/P quotes rather than mistaking the populated names for prices.
+        candidate = parse_win_table(soup)
+        if not win_capture_complete(candidate):
+            best = candidate
+            def ready(d):
+                nonlocal best
+                enforce_deadline()
+                validate_page_route(d, race_date, venue, race_no)
+                info = parse_win_table(BeautifulSoup(d.page_source, "html.parser"))
+                if all(a >= b for a, b in zip(win_capture_score(info), win_capture_score(best))):
+                    best = info
+                    if win_capture_complete(best):
+                        return best
+                return False
+            try:
+                candidate = WebDriverWait(driver, 8, poll_frequency=0.5).until(ready)
+            except TimeoutException:
+                candidate = best  # Preserve the actual partial capture and its time.
+        enforce_deadline()
+        validate_page_route(driver, race_date, venue, race_no)
+        win_data[race_no] = candidate
+        rows, known, complete = win_capture_score(candidate)
+        print("  第{}場：{}匹馬；獨贏有效{}；W/P有效{}".format(race_no, rows, known, complete))
 
     return win_data, total
 
@@ -208,3 +238,4 @@ def fetch_qin_odds(driver, race_date, venue, total_races, from_race=None, to_rac
             ))
 
     return qin_data
+

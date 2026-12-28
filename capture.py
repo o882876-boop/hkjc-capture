@@ -10,7 +10,7 @@ from datetime import datetime
 from pathlib import Path
 
 from hourly_guard import captured_snapshot
-from odds_basic import HK, OddsMap, assess_pools
+from odds_basic import HK, OddsMap, assess_pools, win_capture_complete, keep_better_win
 from schedule_window import WindowClosed, discover, enforce_deadline, is_capture_slot, set_deadline
 import snapshot_store as store
 
@@ -25,11 +25,20 @@ def collect(driver, race_date, venue, first_post, with_indices):
     from fetch_odds import fetch_double_odds, fetch_qin_odds, fetch_win_odds
     win_data, total = fetch_win_odds(driver, race_date, venue)
     for r in range(1, total+1):
-        if not win_data.get(r, {}).get('horses'):
-            refreshed, _ = fetch_win_odds(driver, race_date, venue, r, r)
-            win_data.update(refreshed)
+        if not win_capture_complete(win_data.get(r, {})):
+            try:
+                refreshed, _ = fetch_win_odds(driver, race_date, venue, r, r)
+            except WindowClosed:
+                raise
+            except Exception as exc:
+                print('第{}場獨贏重試失敗：{}'.format(r, type(exc).__name__), flush=True)
+            else:
+                keep_better_win(win_data, refreshed)
     if any(not win_data.get(r, {}).get('horses') for r in range(1, total+1)):
         raise RuntimeError('獨贏場次資料缺漏，不保存快照')
+    incomplete = [r for r in range(1, total+1) if not win_capture_complete(win_data[r])]
+    if incomplete:
+        print("W/P報價仍不完整（保留原始缺值）：", incomplete, flush=True)
     dbl_data = fetch_double_odds(driver, race_date, venue, total)
     qin_data = fetch_qin_odds(driver, race_date, venue, total)
 
@@ -52,7 +61,7 @@ def collect(driver, race_date, venue, first_post, with_indices):
     quality, _, _ = assess_pools(win_data, qin_data, dbl_data)
     if any(row[7] is None or row[7] > 300 for row in quality):
         refreshed, _ = fetch_win_odds(driver, race_date, venue, 1, total)
-        win_data.update(refreshed)
+        keep_better_win(win_data, refreshed)
     indices, status = [], '未啟用'
     if with_indices:
         enforce_deadline()
@@ -160,3 +169,4 @@ if __name__ == '__main__':
         sys.exit(main())
     except WindowClosed as exc:
         print(str(exc), flush=True)
+
